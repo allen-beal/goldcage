@@ -216,6 +216,73 @@ function Mask-NodeUrl([string]$u) {
     return $u
 }
 
+# 从桌面容器内实测出口；三个来源依次尝试，拿到有效 IP 与国家才算成功，全部失败返回 $null
+function Get-DesktopExit([string]$Project, [string]$EnvFile) {
+    foreach ($u in @('https://ipinfo.io/json', 'https://ipwho.is/', 'https://get.geojs.io/v1/ip/geo.json')) {
+        try {
+            $raw = (& docker compose -p $Project --env-file $EnvFile -f compose.yaml exec -T desktop curl -fsSL -m 5 $u 2>$null) -join "`n"
+            if (-not $raw) { continue }
+            $go = $raw | ConvertFrom-Json -ErrorAction Stop
+            $cc = if ($go.country_code) { [string]$go.country_code } else { [string]$go.country }
+            $cc = $cc.ToUpperInvariant()
+            $tz = if ($go.timezone.id) { [string]$go.timezone.id } else { [string]$go.timezone }
+            if ([string]$go.ip -and $cc -match '^[A-Z]{2}$') {
+                return @{ ip = [string]$go.ip; cc = $cc; tz = $tz; city = [string]$go.city }
+            }
+        } catch { }
+    }
+    return $null
+}
+
+# ---------- 多开防冲突 ----------
+# 标识是否已被占用：本目录的配置、任何目录的同名 compose 项目、同名数据卷（卷同名会共用一份登录数据）
+function Test-InstanceNameTaken([string]$Name) {
+    if (Test-Path -LiteralPath (Join-Path (Join-Path $Root 'instances') $Name)) { return $true }
+    docker volume inspect "desktop-${Name}_config" *> $null
+    if ($LASTEXITCODE -eq 0) { return $true }
+    return [bool](docker ps -aq --filter "label=com.docker.compose.project=$(Get-ProjectPrefix)-$Name" 2>$null)
+}
+
+# work → work-2 → work-3；中文等不能当标识的用 env-2、env-3…；Docker 没运行时查不了，返回空串
+function Get-UniqueInstanceName([string]$Wanted) {
+    docker info *> $null
+    if ($LASTEXITCODE -ne 0) { return '' }
+    if ($Wanted -cmatch '^[a-z0-9][a-z0-9\-]{0,15}$' -and $Wanted -notin @('default', 'all')) {
+        $base = $Wanted; $nm = $Wanted; $idx = 2
+    } else {
+        $base = 'env'; $nm = 'env-2'; $idx = 3
+    }
+    while (Test-InstanceNameTaken $nm) { $nm = "$base-$idx"; $idx++ }
+    return $nm
+}
+
+function Get-LocalEnvFiles {
+    $files = @(Join-Path $Root '.env')
+    $dir = Join-Path $Root 'instances'
+    if (Test-Path -LiteralPath $dir) { $files += @(Get-ChildItem -LiteralPath $dir -Directory | ForEach-Object { Join-Path $_.FullName '.env' }) }
+    return @($files | Where-Object { Test-Path -LiteralPath $_ })
+}
+
+# 避开本目录配置、所有容器（含已停止的）登记的端口和正在监听的端口
+function Get-FreeDesktopPort {
+    $used = @{}
+    foreach ($f in (Get-LocalEnvFiles)) { $v = (Read-EnvMap $f)['DESKTOP_PORT']; if ($v) { $used["$v"] = $true } }
+    $ids = @(docker ps -aq 2>$null)
+    if ($ids.Count -gt 0) {
+        $bound = (docker inspect -f '{{range .HostConfig.PortBindings}}{{range .}}{{.HostPort}} {{end}}{{end}}' $ids 2>$null) -join ' '
+        foreach ($m in [regex]::Matches($bound, '\d+')) { $used[$m.Value] = $true }
+    }
+    # 已新建但还没启动过的环境没有容器，端口记在数据卷标签上
+    $vols = @(docker volume ls -q --filter 'label=goldcage.port' 2>$null)
+    if ($vols.Count -gt 0) {
+        $bound = (docker volume inspect -f '{{range .Labels}}{{.}} {{end}}' $vols 2>$null) -join ' '
+        foreach ($m in [regex]::Matches($bound, '\d+')) { $used[$m.Value] = $true }
+    }
+    $p = 3101
+    while ($used.ContainsKey("$p") -or (Test-LocalPort $p)) { $p++ }
+    return $p
+}
+
 function Get-ProjectPrefix {
     $cy = Join-Path $Root 'compose.yaml'
     if (Test-Path -LiteralPath $cy) {
@@ -596,19 +663,36 @@ while ($true) {
             }
 
             if ($path -eq '/api/adopt-volume') {
-                $vol = [string]$jb.volume; $nm = [string]$jb.name
+                $vol = [string]$jb.volume; $nm = ([string]$jb.name).Trim()
+                $slug = if ($nm -and $nm -ne 'default') { Get-UniqueInstanceName $nm } else { $nm }
+                $err = ''
+                if ($vol -notmatch '^[A-Za-z0-9_.\-]+$') { $err = '数据卷名称无效' }
+                elseif (-not $nm) { $err = '请输入环境名称' }
+                elseif (-not $slug) { $err = '请先启动 Docker Desktop，再新建或认领环境（需要检查是否和已有环境冲突）' }
+                elseif ((docker ps -aq --filter "volume=$vol" 2>$null) -or @(Get-LocalEnvFiles | Where-Object { (Read-EnvMap $_)['DATA_VOLUME'] -eq $vol }).Count -gt 0) {
+                    $err = "数据卷 $vol 已被另一套环境使用，不能重复认领"
+                }
+                if ($err) {
+                    Send-JsonResponse $stream '200 OK' @{ ok = $false; error = $err }
+                    $client.Close(); continue
+                }
                 if ($nm -eq 'default') {
                     Write-EnvKey (Join-Path $Root '.env') 'DATA_VOLUME' $vol
                     Write-EnvKey (Join-Path $Root '.env') 'BOX_NOTE' "认领自历史数据卷 $vol"
                 } else {
-                    $dir = Join-Path $Root "instances\$nm"
+                    $port = Get-FreeDesktopPort
+                    $dir = Join-Path $Root "instances\$slug"
                     New-Item -ItemType Directory -Force -Path $dir | Out-Null
                     Copy-Item -LiteralPath (Join-Path $Root '.env') -Destination (Join-Path $dir '.env') -Force
                     $baseSb = if (Test-Path -LiteralPath (Join-Path $Root 'proxy\sing-box.json')) { Join-Path $Root 'proxy\sing-box.json' } else { Join-Path $Root 'proxy\sing-box.json.example' }
                     Copy-Item -LiteralPath $baseSb -Destination (Join-Path $dir 'sing-box.json') -Force
                     Write-EnvKey (Join-Path $dir '.env') 'DATA_VOLUME' $vol
-                    Write-EnvKey (Join-Path $dir '.env') 'SINGBOX_CONFIG' "./instances/$nm/sing-box.json"
-                    Write-EnvKey (Join-Path $dir '.env') 'DESKTOP_PORT' "3101"
+                    Write-EnvKey (Join-Path $dir '.env') 'SINGBOX_CONFIG' "./instances/$slug/sing-box.json"
+                    Write-EnvKey (Join-Path $dir '.env') 'DESKTOP_PORT' "$port"
+                    Write-EnvKey (Join-Path $dir '.env') 'BOX_DISPLAY_NAME' $nm
+                    # 不沿用默认环境的身份与地区：主机名首次启动时生成，地区按出口重新锁定
+                    foreach ($k in @('BOX_HOSTNAME', 'DATA_DIR', 'BOX_CITY', 'BOX_LOCKED_IP')) { Write-EnvKey (Join-Path $dir '.env') $k '' }
+                    foreach ($k in @('BOX_COUNTRY', 'BOX_TZ', 'BOX_LANG')) { Write-EnvKey (Join-Path $dir '.env') $k 'auto' }
                     Write-EnvKey (Join-Path $dir '.env') 'BOX_NOTE' "认领自历史数据卷 $vol"
                 }
                 Send-JsonResponse $stream '200 OK' @{ ok = $true }
@@ -631,11 +715,10 @@ while ($true) {
 
             if ($path -eq '/api/create') {
                 $rawTitle = if ($jb.display_name) { ([string]$jb.display_name).Trim() } else { ([string]$jb.name).Trim() }
-                $nm = $rawTitle
-                if ($nm -notmatch '^[a-z0-9][a-z0-9\-]*$' -or $nm -in @('default', 'all') -or (Test-Path -LiteralPath (Join-Path $Root "instances\$nm"))) {
-                    $idx = 2
-                    while (Test-Path -LiteralPath (Join-Path $Root "instances\env-$idx")) { $idx++ }
-                    $nm = "env-$idx"
+                $nm = Get-UniqueInstanceName $rawTitle
+                if (-not $nm) {
+                    Send-JsonResponse $stream '200 OK' @{ ok = $false; error = '请先启动 Docker Desktop，再新建或认领环境（需要检查是否和已有环境冲突）' }
+                    $client.Close(); continue
                 }
                 $tArgs = @('-File', $GoldCagePs1, '-Action', 'new-instance', '-Instance', $nm, '-Auto')
                 if (-not $jb.hostrun) { $tArgs += '-PureIsolation' }
@@ -645,12 +728,15 @@ while ($true) {
                 } else {
                     $tArgs += @('-Proxy', [string]$jb.port)
                 }
+                # 名称和备注由新建脚本自己写入，避免两个进程同时改 .env
+                $env:GC_NEW_DISPLAY_NAME = $rawTitle; $env:GC_NEW_NOTE = [string]$jb.note
                 $tid = Start-LauncherTask $tArgs
-                Start-Sleep -Milliseconds 700
+                $env:GC_NEW_DISPLAY_NAME = $null; $env:GC_NEW_NOTE = $null
+                # 等配置写好再返回，下一次新建才能看到这套占用的标识和端口
                 $ef = Join-Path $Root "instances\$nm\.env"
-                if (Test-Path -LiteralPath $ef) {
-                    Write-EnvKey $ef 'BOX_DISPLAY_NAME' $rawTitle
-                    if ($jb.note) { Write-EnvKey $ef 'BOX_NOTE' ([string]$jb.note) }
+                for ($i = 0; $i -lt 60; $i++) {
+                    if ((Read-EnvMap $ef)['DATA_VOLUME'] -eq "desktop-${nm}_config") { break }
+                    Start-Sleep -Milliseconds 250
                 }
                 Send-JsonResponse $stream '200 OK' @{ ok = $true; name = $nm; display_name = $rawTitle; task_id = $tid }
                 $client.Close(); continue
@@ -696,11 +782,10 @@ while ($true) {
                     & docker compose -p $proj --env-file $ef -f compose.yaml stop *> $null
                     Send-JsonResponse $stream '200 OK' @{ ok = $true }
                 } elseif ($act -eq 'open') {
-                    $raw = (& docker compose -p $proj --env-file $ef -f compose.yaml exec -T desktop curl -fsSL -m 5 'https://ipinfo.io/json' 2>$null) -join "`n"
-                    if ($raw) {
-                        $go = $raw | ConvertFrom-Json
-                        $ip = [string]$go.ip; $cc = ([string]$go.country).ToUpperInvariant(); $tz = [string]$go.timezone; $ct = [string]$go.city
-                        $locked = [string]$em['BOX_LOCKED_IP']
+                    $geo = Get-DesktopExit $proj $ef
+                    $locked = [string]$em['BOX_LOCKED_IP']
+                    if ($geo) {
+                        $ip = $geo.ip; $cc = $geo.cc; $tz = $geo.tz; $ct = $geo.city
                         if ($cc -in @('CN','HK','MO','RU','BY','IR','KP','CU','SY','VE','MM','AF')) {
                             Send-JsonResponse $stream '200 OK' @{ ok = $true; blocked = $true; reason = 'unsupported_region'; url = "http://127.0.0.1:$prt"; locked_ip = $locked; current_ip = $ip; current_country = $cc; current_city = $ct; current_tz = $tz }
                         } elseif ($locked -and $ip -and $ip -ne $locked) {
@@ -709,7 +794,7 @@ while ($true) {
                             Send-JsonResponse $stream '200 OK' @{ ok = $true; opened = $true; url = "http://127.0.0.1:$prt" }
                         }
                     } else {
-                        Send-JsonResponse $stream '200 OK' @{ ok = $true; opened = $true; url = "http://127.0.0.1:$prt" }
+                        Send-JsonResponse $stream '200 OK' @{ ok = $true; blocked = $true; reason = 'probe_failed'; url = "http://127.0.0.1:$prt"; locked_ip = $locked; current_ip = ''; current_country = ''; current_city = ''; current_tz = '' }
                     }
                 } elseif ($act -eq 'accept-ip-and-open') {
                     if ($jb.new_ip -and ([string]$jb.country) -notin @('CN','HK','MO','RU','BY','IR','KP','CU','SY','VE','MM','AF')) {

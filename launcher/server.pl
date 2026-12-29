@@ -570,17 +570,16 @@ sub resolve_target_env {
     };
 }
 
+# 挑一个不和任何安装目录、数据卷冲突的标识；Docker 没运行时查不了，返回空串
 sub generate_unique_slug {
     my ($input) = @_;
     $input //= '';
     $input =~ s/^\s+|\s+$//g;
-    if ($input =~ /^[a-z0-9][a-z0-9-]*$/ && $input ne 'default' && $input ne 'all' && !d_exists("$ROOT/instances/$input")) {
-        return $input;
-    }
-    my $idx = 2;
-    while (d_exists("$ROOT/instances/env-$idx")) { $idx++; }
-    return "env-$idx";
+    my ($rc, $out) = run_bash_capture("cd " . shell_quote($ROOT) . " && . mac/lib-instance.sh && docker info >/dev/null 2>&1 && printf 'SLUG=%s\\n' \"\$(pick_instance_name " . shell_quote($input) . ")\"");
+    return ($rc == 0 && $out =~ /^SLUG=([a-z0-9][a-z0-9-]*)$/m) ? $1 : '';
 }
+
+my $NEED_DOCKER_MSG = '请先启动 Docker Desktop，再新建或认领环境（需要检查是否和已有环境冲突）';
 
 sub handle_rename {
     my ($body) = @_;
@@ -688,14 +687,8 @@ sub handle_create {
 
     my $req_slug = $body->{slug} // $body->{name} // '';
     $req_slug =~ s/^\s+|\s+$//g;
-    my $name;
-    if ($req_slug =~ /^[a-z0-9][a-z0-9-]*$/ && $req_slug ne 'default' && $req_slug ne 'all') {
-        return { ok => JSON::PP::false, error => "环境标识「$req_slug」已经存在，请换一个" }
-            if d_exists("$ROOT/instances/$req_slug");
-        $name = $req_slug;
-    } else {
-        $name = generate_unique_slug($raw_title);
-    }
+    my $name = generate_unique_slug($req_slug);
+    return { ok => JSON::PP::false, error => $NEED_DOCKER_MSG } unless length $name;
 
     my $note = $body->{note} // '';
     my $mode = $body->{mode} // 'node';
@@ -713,7 +706,7 @@ sub handle_create {
              . "instance_use " . shell_quote($name) . "; "
              . "dp=\$(free_port); "
              . "set_env DESKTOP_PORT \"\$dp\"; "
-             . "set_env BOX_HOSTNAME \"\$(gen_hostname)\"; "
+             . "set_env BOX_HOSTNAME \"\$(unique_hostname)\"; "
              . "set_env BOX_DISPLAY_NAME " . shell_quote($raw_title) . "; "
              . "set_env BOX_NOTE " . shell_quote($note) . "; "
              . "set_env DATA_VOLUME " . shell_quote("desktop-${name}_config") . "; "
@@ -729,7 +722,8 @@ sub handle_create {
         $prep .= "set_env PROXY_MODE port; set_env PROXY_PORT " . shell_quote($port) . "; "
                . "set_env PROXY_NODE_URL ''; set_env PROXY_SUB_NODE ''; ";
     }
-    $prep .= "sync_outlet_from_env";
+    # 最后立即建好数据卷占位，防止别的安装目录取到同名标识
+    $prep .= "sync_outlet_from_env; docker volume create --label \"goldcage.port=\$dp\" " . shell_quote("desktop-${name}_config") . " >/dev/null";
 
     my ($rc, $out) = run_bash_capture($prep);
     if ($rc != 0) {
@@ -754,6 +748,9 @@ sub handle_adopt_volume {
 
     my ($vrc) = run_bash_capture("docker volume inspect " . shell_quote($vol) . " >/dev/null 2>&1");
     return { ok => JSON::PP::false, error => "找不到数据卷 $vol" } unless $vrc == 0;
+    # 同一数据卷不能给两套环境用：可能是停着的容器，也可能只写在本目录某套配置里
+    my ($urc, $uout) = run_bash_capture("cd " . shell_quote($ROOT) . "; docker ps -aq --filter " . shell_quote("volume=$vol") . "; grep -lxF " . shell_quote("DATA_VOLUME=$vol") . " .env instances/*/.env 2>/dev/null");
+    return { ok => JSON::PP::false, error => "数据卷 $vol 已被另一套环境使用，不能重复认领" } if $uout =~ /\S/;
 
     my ($mrc, $mout) = run_bash_capture(
         "docker run --rm -v " . shell_quote("$vol:/cfg:ro") . " --entrypoint sh ghcr.io/sagernet/sing-box:latest -c "
@@ -777,6 +774,7 @@ sub handle_adopt_volume {
     }
 
     my $slug = generate_unique_slug($raw_title);
+    return { ok => JSON::PP::false, error => $NEED_DOCKER_MSG } unless length $slug;
     my $prep = "set -e; cd " . shell_quote($ROOT) . "; . mac/lib-instance.sh; "
              . "base_env='.env'; [ -f \"\$base_env\" ] || base_env='.env.example'; "
              . "base_sb='proxy/sing-box.json'; [ -f \"\$base_sb\" ] || base_sb='proxy/sing-box.json.example'; "
@@ -784,7 +782,7 @@ sub handle_adopt_volume {
              . "cp \"\$base_env\" \"\$dir/.env\"; cp \"\$base_sb\" \"\$dir/sing-box.json\"; chmod 600 \"\$dir/.env\"; "
              . "instance_use " . shell_quote($slug) . "; "
              . "dp=\$(free_port); set_env DESKTOP_PORT \"\$dp\"; "
-             . "set_env BOX_HOSTNAME \"\$(gen_hostname)\"; "
+             . "set_env BOX_HOSTNAME \"\$(unique_hostname)\"; "
              . "set_env BOX_DISPLAY_NAME " . shell_quote($raw_title) . "; "
              . "set_env DATA_VOLUME " . shell_quote($vol) . "; "
              . "set_env SINGBOX_CONFIG " . shell_quote("./instances/$slug/sing-box.json") . "; "
@@ -867,7 +865,8 @@ sub handle_action {
 
     # open-check：仅做出口 IP 与地区安全核验并返回桌面 URL，由前端直接通过 window.open / location.href 零延迟打开独立 App 窗口
     if ($act eq 'open') {
-        my $chk = "set -e; cd " . shell_quote($wdir) . "; . mac/lib-instance.sh; "
+        # 核验一律用启动器自带的函数库：跨目录接入的老版本没有 probe_proxy_geoip，用它自己的库会每次都误报探测失败
+        my $chk = "set -e; cd " . shell_quote($ROOT) . "; . mac/lib-instance.sh; cd " . shell_quote($wdir) . "; "
                 . "instance_use " . shell_quote($inst) . "; PROJECT=" . shell_quote($proj) . "; "
                 . "port=\$(get_env DESKTOP_PORT); port=\${port:-$dprt}; "
                 . "locked=\$(get_env BOX_LOCKED_IP); "
@@ -876,7 +875,8 @@ sub handle_action {
                 . "  printf 'GEO|%s|%s|%s|%s|%s|%s|%s\\n' \"\$port\" \"\$locked\" \"\$PROBED_IP\" \"\$PROBED_CC\" \"\$PROBED_CITY\" \"\$PROBED_TZ\" \"\$unsup\"; "
                 . "else printf 'NOGEO|%s|%s\\n' \"\$port\" \"\$locked\"; fi";
         my ($rc, $out) = run_bash_capture($chk);
-        if ($out =~ /GEO\|([^\n]+)/) {
+        # 必须锚定行首：否则 NOGEO（探测失败）会被当成 GEO 误判为核验通过
+        if ($out =~ /^GEO\|([^\n]+)/m) {
             my ($prt, $locked, $ip, $cc, $city, $tz, $unsup) = split /\|/, $1, 7;
             $unsup =~ s/\s+//g if defined $unsup;
             if (($unsup // '0') eq '1') {
@@ -895,7 +895,7 @@ sub handle_action {
             }
             return { ok => JSON::PP::true, opened => JSON::PP::true, url => "http://127.0.0.1:$prt" };
         }
-        if ($out =~ /NOGEO\|(\d+)\|([^\r\n]*)/) {
+        if ($out =~ /^NOGEO\|(\d+)\|([^\r\n]*)/m) {
             my ($prt, $locked) = ($1, $2);
             return {
                 ok => JSON::PP::true, blocked => JSON::PP::true, reason => 'probe_failed',

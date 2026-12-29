@@ -124,10 +124,60 @@ ensure_identity() {
 port_in_use() {
   local p="$1" i
   for i in $(instance_list); do [ "$(port_of "$i")" = "$p" ] && return 0; done
+  printf '%s\n' "${DOCKER_PORTS:-}" | grep -qx "$p" && return 0
   lsof -nP -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1
 }
 
-free_port() { local p=3100; while port_in_use "$p"; do p=$((p + 1)); done; echo "$p"; }
+# 所有容器登记的真机端口，包括其他安装目录里已停止的：它们没在监听，但一启动就会撞上。
+# 已新建但还没启动过的环境没有容器，端口记在数据卷的 goldcage.port 标签上
+docker_host_ports() {
+  local ids vols
+  vols="$(docker volume ls -q --filter label=goldcage.port 2>/dev/null)"
+  # shellcheck disable=SC2086
+  [ -z "$vols" ] || docker volume inspect -f '{{index .Labels "goldcage.port"}}' $vols 2>/dev/null
+  ids="$(docker ps -aq 2>/dev/null)"
+  # shellcheck disable=SC2086  # 每个容器 ID 是一个参数
+  [ -z "$ids" ] || docker inspect -f '{{range .HostConfig.PortBindings}}{{range .}}{{println .HostPort}}{{end}}{{end}}' $ids 2>/dev/null
+}
+
+# 实例名是否已被占用：本目录的配置、任何目录的同名 compose 项目、同名数据卷。
+# 数据卷名不带安装目录信息，不查的话两个目录的同名实例会共用一份登录数据。
+instance_name_taken() {
+  local n="$1" proj
+  [ -e "$INSTANCES_DIR/$n" ] && return 0
+  docker volume inspect "desktop-${n}_config" >/dev/null 2>&1 && return 0
+  proj="$(instance_use "$n" >/dev/null 2>&1 || true; printf '%s' "$PROJECT")"
+  [ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$proj" 2>/dev/null)" ]
+}
+
+# 按期望的名字挑一个没被占用的：work → work-2 → work-3；中文等不能当标识的用 env-2、env-3…
+pick_instance_name() {
+  local LC_ALL=C base="$1" n i=2
+  if [[ "$base" =~ ^[a-z0-9][a-z0-9-]{0,15}$ ]] && [ "$base" != default ] && [ "$base" != all ]; then
+    n="$base"
+  else
+    base=env; n=env-2; i=3
+  fi
+  while instance_name_taken "$n"; do n="$base-$i"; i=$((i + 1)); done
+  printf '%s\n' "$n"
+}
+
+# 生成一个本机其他实例没用过的主机名
+unique_hostname() {
+  local h="" used i ids
+  used="$(for i in $(instance_list); do ( instance_use "$i" >/dev/null 2>&1 && get_env BOX_HOSTNAME ); done)"
+  ids="$(docker ps -aq 2>/dev/null)"
+  # shellcheck disable=SC2086
+  [ -z "$ids" ] || used="$used
+$(docker inspect -f '{{.Config.Hostname}}' $ids 2>/dev/null)"
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    h="$(gen_hostname)"
+    printf '%s\n' "$used" | grep -qx "$h" || break
+  done
+  printf '%s\n' "$h"
+}
+
+free_port() { local p=3100 DOCKER_PORTS; DOCKER_PORTS="$(docker_host_ports)"; while port_in_use "$p"; do p=$((p + 1)); done; echo "$p"; }
 
 new_instance() {
   local name="$1" dir base_env base_sb port cur
@@ -135,6 +185,7 @@ new_instance() {
   [ "$name" != default ] || fail "default 是默认实例的名字，请换一个"
   dir="$INSTANCES_DIR/$name"
   [ ! -e "$dir" ] || fail "实例 $name 已经存在：$dir"
+  ! instance_name_taken "$name" || fail "名字 $name 已被其他安装目录的环境或遗留数据卷 desktop-${name}_config 占用，请换一个（想沿用旧数据请在启动器里认领）"
 
   base_env=".env"; [ -f "$base_env" ] || base_env=".env.example"
   base_sb="proxy/sing-box.json"; [ -f "$base_sb" ] || base_sb="proxy/sing-box.json.example"
@@ -146,8 +197,11 @@ new_instance() {
   instance_use "$name" || fail "实例配置创建失败"
   port="$(free_port)"
   set_env DESKTOP_PORT "$port"
-  set_env BOX_HOSTNAME "$(gen_hostname)"
+  set_env BOX_HOSTNAME "$(unique_hostname)"
+  set_env BOX_DISPLAY_NAME ""   # 不沿用默认实例的名称和备注
+  set_env BOX_NOTE ""
   set_env DATA_VOLUME "desktop-${name}_config"
+  docker volume create --label "goldcage.port=$port" "desktop-${name}_config" >/dev/null 2>&1 || true   # 立即占位，防止别的目录取到同名
   set_env SINGBOX_CONFIG "./$dir/sing-box.json"
   set_env DATA_DIR ""      # 数据放在这套自己的 Docker 数据卷里
   # 新实例按它自己选用的网络出口（独立 VPN 节点或代理端口）所在具体城市自动匹配城市时区与地区（语言仍保持纯英文）

@@ -1439,6 +1439,18 @@ function Get-FreeDesktopPort {
             if ($pl) { $pv = 0; if ([int]::TryParse($pl.Substring(13).Trim(), [ref]$pv)) { $used.Add($pv) } }
         }
     }
+    # 所有容器登记的端口，包括其他安装目录里已停止的：它们没在监听，但一启动就会撞上
+    $ids = @(docker ps -aq 2>$null)
+    if ($ids.Count -gt 0) {
+        $bound = (docker inspect -f '{{range .HostConfig.PortBindings}}{{range .}}{{.HostPort}} {{end}}{{end}}' $ids 2>$null) -join ' '
+        foreach ($m in [regex]::Matches($bound, '\d+')) { $used.Add([int]$m.Value) }
+    }
+    # 已新建但还没启动过的环境没有容器，端口记在数据卷标签上
+    $vols = @(docker volume ls -q --filter 'label=goldcage.port' 2>$null)
+    if ($vols.Count -gt 0) {
+        $bound = (docker volume inspect -f '{{range .Labels}}{{.}} {{end}}' $vols 2>$null) -join ' '
+        foreach ($m in [regex]::Matches($bound, '\d+')) { $used.Add([int]$m.Value) }
+    }
     $p = 3001
     while ($used.Contains($p) -or (Test-PortLocal $p)) { $p++ }
     return $p
@@ -1456,6 +1468,11 @@ function New-GoldCageInstance([string]$Name) {
     $dir = Join-Path $InstancesDir $Name
     if (Test-Path -LiteralPath $dir) { Fail "实例 $Name 已经存在：$dir" }
 
+    # 先启动 Docker，才能查出和其他安装目录的环境有没有冲突（数据卷同名会共用一份登录数据）
+    Ensure-Docker
+    docker volume inspect "desktop-${Name}_config" *> $null
+    if ($LASTEXITCODE -eq 0) { Fail "名字 $Name 已被其他安装目录的环境或遗留数据卷 desktop-${Name}_config 占用，请换一个（想沿用旧数据请在启动器里认领）" }
+
     $baseEnv = if (Test-Path -LiteralPath (Join-Path $Root '.env')) { Join-Path $Root '.env' } else { Join-Path $Root '.env.example' }
     $baseSb  = if (Test-Path -LiteralPath (Join-Path $Root 'proxy\sing-box.json')) { Join-Path $Root 'proxy\sing-box.json' } else { Join-Path $Root 'proxy\sing-box.json.example' }
     $port = Get-FreeDesktopPort
@@ -1464,7 +1481,14 @@ function New-GoldCageInstance([string]$Name) {
     Copy-Item -LiteralPath $baseSb  -Destination (Join-Path $dir 'sing-box.json')
 
     Use-Instance $Name
+    if (docker ps -aq --filter "label=com.docker.compose.project=$($script:ProjectName)" 2>$null) {
+        Remove-Item -LiteralPath $dir -Recurse -Force
+        Fail "名字 $Name 已被其他安装目录的环境占用，请换一个"
+    }
+    docker volume create --label "goldcage.port=$port" "desktop-${Name}_config" *> $null   # 立即占位，防止别的目录取到同名
     Set-EnvValue 'DESKTOP_PORT' "$port"
+    Set-EnvValue 'BOX_DISPLAY_NAME' ([string]$env:GC_NEW_DISPLAY_NAME)   # 启动器传入；命令行新建时留空，不沿用默认实例的
+    Set-EnvValue 'BOX_NOTE' ([string]$env:GC_NEW_NOTE)
     Set-EnvValue 'BOX_HOSTNAME' ''
     Set-EnvValue 'DATA_VOLUME' "desktop-${Name}_config"
     Set-EnvValue 'SINGBOX_CONFIG' "./instances/$Name/sing-box.json"
@@ -1475,7 +1499,6 @@ function New-GoldCageInstance([string]$Name) {
     Set-EnvValue 'BOX_LANG' 'auto'
     Set-EnvValue 'BOX_LOCKED_IP' ''
 
-    Ensure-Docker
     Ensure-Identity
     Write-Host ""
     Write-Host "【实例 $Name 的网络出口】" -ForegroundColor Cyan

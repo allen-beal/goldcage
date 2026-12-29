@@ -12,8 +12,8 @@ if [ -z "$name" ]; then
   echo "  已有实例：$(instance_list | paste -sd ' ' -)"
   read -r -p "  给新实例起个名字（小写字母、数字、连字符，例如 work）：" name
 fi
+ensure_docker   # 先启动 Docker，才能查出和其他目录的环境有没有冲突
 new_instance "$name"
-ensure_docker
 start_instance "$name"
 show_notice
 echo "以后双击 start.command 时会出现实例列表，可以选择启动哪一套。"
