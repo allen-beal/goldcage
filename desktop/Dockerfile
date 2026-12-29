@@ -123,4 +123,4 @@ RUN . /usr/local/lib/region.sh && \
     region_compute_profile "${BOX_COUNTRY}" "${BOX_TZ}" "${BOX_LANG}" && \
     region_apply_system
 
-LABEL org.opencontainers.image.licenses="PolyForm-Noncommercial-1.0.0 AND LicenseRef-GoldCage-No-AI-Training-1.0"
+LABEL org.opencontainers.image.licenses="PolyForm-Noncommercial-1.0.0 AND LicenseRef-GoldCage-No-AI-Training-1.0 AND LicenseRef-GoldCage-Keep-Attribution-1.0"
